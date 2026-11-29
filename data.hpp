@@ -65,6 +65,8 @@ public:
   static int ShowProgress(float portion, float seconds);
 
   static void UpdateTimezoneEnvironment();
+  // Follows the Android time zone unless one was picked in TWRP. Needs /data.
+  static void ApplySystemTimezone();
 
   static void Vibrate(const std::string& key);
 

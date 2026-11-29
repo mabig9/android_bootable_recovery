@@ -20,12 +20,14 @@
 #include <unistd.h>
 
 #include <charconv>
+#include <cstring>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_set>
 
@@ -36,6 +38,8 @@
 #include <fstab/fstab.h>
 
 #include "data.hpp"
+
+static constexpr auto kDefaultTimeZone = "CST6CDT,M3.2.0,M11.1.0";
 #ifndef TW_NO_SCREEN_TIMEOUT
 #include "gui/blanktimer.hpp"
 #endif
@@ -363,11 +367,113 @@ int DataManager::ShowProgress(float portion, const float seconds) {
   return 0;
 }
 
+// Android time zone found by ApplySystemTimezone(), empty until /data is read.
+static std::string system_timezone;
+
 void DataManager::UpdateTimezoneEnvironment() {
-  const std::string timezone_value = GetStrValue(TW_TIME_ZONE_VAR);
+  std::string timezone_value = GetStrValue(TW_TIME_ZONE_VAR);
+  // A zone picked in the TWRP settings always wins over the system one.
+  if (timezone_value == kDefaultTimeZone && !system_timezone.empty())
+    timezone_value = system_timezone;
   setenv("TZ", timezone_value.c_str(), 1);
   tzset();
   android::base::SetProperty("persist.sys.timezone", timezone_value);
+}
+
+// Reads one string property from Android's /data/property/persistent_properties.
+// The file is a PersistentProperties protobuf: repeated field 1 holding
+// records with name (field 1) and value (field 2), all length-delimited.
+static std::optional<std::string> ReadPersistentProperty(const std::string& wanted) {
+  std::string buf;
+  if (!android::base::ReadFileToString("/data/property/persistent_properties", &buf))
+    return std::nullopt;
+
+  auto read_varint = [](const std::string& b, size_t& pos, uint64_t& out) {
+    out = 0;
+    for (int shift = 0; pos < b.size() && shift < 64; shift += 7) {
+      const uint8_t byte = static_cast<uint8_t>(b[pos++]);
+      out |= static_cast<uint64_t>(byte & 0x7f) << shift;
+      if (!(byte & 0x80)) return true;
+    }
+    return false;
+  };
+  // Returns the payload of a length-delimited field, or false on a parse error.
+  auto read_bytes = [&](const std::string& b, size_t& pos, std::string_view& out) {
+    uint64_t len;
+    if (!read_varint(b, pos, len) || len > b.size() - pos) return false;
+    out = std::string_view(b).substr(pos, len);
+    pos += len;
+    return true;
+  };
+
+  size_t pos = 0;
+  while (pos < buf.size()) {
+    uint64_t key;
+    std::string_view record;
+    if (!read_varint(buf, pos, key) || key != 0x0a || !read_bytes(buf, pos, record))
+      return std::nullopt;
+    const std::string rec(record);
+    std::string_view name, value;
+    size_t rpos = 0;
+    while (rpos < rec.size()) {
+      uint64_t rkey;
+      std::string_view field;
+      if (!read_varint(rec, rpos, rkey) || (rkey & 7) != 2 || !read_bytes(rec, rpos, field))
+        break;
+      if (rkey == 0x0a) name = field;
+      else if (rkey == 0x12) value = field;
+    }
+    if (name == wanted) return std::string(value);
+  }
+  return std::nullopt;
+}
+
+// Looks a zone up in the index of the bionic tzdata file, the same paths
+// bionic itself tries. Layout: char[12] version, then big-endian int32
+// index_offset, data_offset, final_offset; each index entry is a 40-byte
+// NUL-padded name and three int32 (offset, length, unused).
+static bool TzdataHasZone(const std::string& zone) {
+  for (const char* path : {"/apex/com.android.tzdata/etc/tz/tzdata",
+                           "/system/usr/share/zoneinfo/tzdata"}) {
+    std::string buf;
+    if (!android::base::ReadFileToString(path, &buf) || buf.size() < 24 ||
+        buf.compare(0, 6, "tzdata") != 0)
+      continue;
+    auto be32 = [&](size_t off) {
+      return (static_cast<uint32_t>(static_cast<uint8_t>(buf[off])) << 24) |
+             (static_cast<uint32_t>(static_cast<uint8_t>(buf[off + 1])) << 16) |
+             (static_cast<uint32_t>(static_cast<uint8_t>(buf[off + 2])) << 8) |
+             static_cast<uint32_t>(static_cast<uint8_t>(buf[off + 3]));
+    };
+    constexpr size_t kNameLen = 40, kEntryLen = kNameLen + 12;
+    const size_t index_offset = be32(12), data_offset = be32(16);
+    if (index_offset > data_offset || data_offset > buf.size()) continue;
+    for (size_t off = index_offset; off + kEntryLen <= data_offset; off += kEntryLen) {
+      const std::string_view name(buf.data() + off, strnlen(buf.data() + off, kNameLen));
+      if (name == zone) return true;
+    }
+    // A valid tzdata file without the zone: bionic would not look further.
+    return false;
+  }
+  return false;
+}
+
+void DataManager::ApplySystemTimezone() {
+  const std::optional<std::string> zone = ReadPersistentProperty("persist.sys.timezone");
+  if (!zone || zone->empty()) {
+    LOGINFO("No system time zone found\n");
+    return;
+  }
+  // Olson IDs resolve through the tzdata file in the recovery ramdisk. An
+  // unknown ID would silently fall back to UTC, so check it is really there.
+  if (!TzdataHasZone(*zone)) {
+    LOGINFO("System time zone '%s' is not in tzdata\n", zone->c_str());
+    return;
+  }
+  system_timezone = *zone;
+  LOGINFO("System time zone is '%s'\n", zone->c_str());
+  // Settings may be read before or after decryption; both paths end here.
+  UpdateTimezoneEnvironment();
 }
 
 void DataManager::SetBackupFolder() {
@@ -639,7 +745,7 @@ void DataManager::SetDefaultValues() {
   persist_[TW_DISABLE_FREE_SPACE_VAR] = false;
   persist_[TW_FORCE_DIGEST_CHECK_VAR] = false;
   persist_[TW_USE_COMPRESSION_VAR] = false;
-  persist_[TW_TIME_ZONE_VAR] = "CST6CDT,M3.2.0,M11.1.0";
+  persist_[TW_TIME_ZONE_VAR] = kDefaultTimeZone;
   persist_[TW_GUI_SORT_ORDER] = true;
   persist_[TW_RM_RF_VAR] = false;
   persist_[TW_SKIP_DIGEST_CHECK_VAR] = false;

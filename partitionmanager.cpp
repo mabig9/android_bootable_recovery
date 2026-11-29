@@ -1854,6 +1854,7 @@ void TWPartitionManager::PostDecrypt(const std::string& block_device) const {
     LOGINFO("New storage path after decryption: %s\n", dat->storage_path_.c_str());
 
     DataManager::LoadTWRPFolderInfo();
+    DataManager::ApplySystemTimezone();
     UpdateSystemDetails(true);
     OutputPartition(dat);
     if (!android::base::StartsWith(dat->actual_block_device_, "/dev/block/mmcblk")) {
