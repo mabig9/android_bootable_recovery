@@ -845,6 +845,9 @@ public:
   // Opens the uevent netlink socket
   void SetupUevent();
 
+  // Handles the disks that were plugged in before TWRP started
+  void AddPresentUeventDevices();
+
   static UeventBlockData GetEventBlockValues(char* buf, int len);
 
   // Scans the buffer from uevent data and loads the appropriate data into a UeventBlockData struct for processing

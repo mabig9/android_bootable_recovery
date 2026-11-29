@@ -567,6 +567,24 @@ void TWPartitionManager::SetupFstabPartitions(const bool display_error) {
   DataManager::SetValue("tw_active_slot", GetActiveSlotDisplay());
 #endif
   SetupUevent();
+  AddPresentUeventDevices();
+}
+
+void TWPartitionManager::AddPresentUeventDevices() {
+  // Disks plugged in before TWRP started sent their uevents to nobody, so handle
+  // each one under /sys/block as if it had just been added.
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator("/sys/block", ec)) {
+    const fs::path device = fs::canonical(entry.path(), ec);
+    if (ec || !device.string().starts_with("/sys/devices/")) continue;
+    HandleUevent({
+        .action = "add",
+        .subsystem = "block",
+        .block_device = entry.path().filename().string(),
+        .type = "disk",
+        .sysfs_path = device.string().substr(strlen("/sys")),
+    });
+  }
 }
 
 int TWPartitionManager::WriteFstab() const {
@@ -3020,6 +3038,11 @@ void TWPartitionManager::RemoveUeventDevices(const std::string& sysfs_path) {
   }
 }
 
+// ueventd creates the node from the same uevent we are handling, so it can lag behind.
+static void WaitForBlockNode(const std::string& path) {
+  for (int i = 0; i < 20 && !TWFunc::IsPathExists(path); ++i) usleep(50000);
+}
+
 void TWPartitionManager::HandleUevent(const UeventBlockData& uevent_data) {
   for (TWPartition* partition : partitions_) {
     if (!partition->sysfs_entry_.empty()) {
@@ -3033,13 +3056,30 @@ void TWPartitionManager::HandleUevent(const UeventBlockData& uevent_data) {
       if (device == uevent_data.sysfs_path.substr(0, device.size())) {
         // Found a match
         if (uevent_data.action == "add") {
-          partition->primary_block_device_ = fs::path("/dev/block") / uevent_data.block_device;
+          // A partition event points at the partition, but the entry always holds the
+          // disk: FindActualBlockDevice() turns its partitions into sub-partitions and
+          // skips the ones it already has. The disk event usually comes before the
+          // partition nodes exist, so each partition event rebuilds the list.
+          std::string disk = uevent_data.block_device;
+          if (uevent_data.type == "partition") {
+            // Listed already from the disk event: rescanning finds nothing new and
+            // would offer the bare disk as storage again.
+            if (FindPartitionByBlockDevice(fs::path("/dev/block") / uevent_data.block_device))
+              return;
+            // DEVPATH ends in .../block/<disk>/<partition>
+            disk = fs::path(uevent_data.sysfs_path).parent_path().filename().string();
+            WaitForBlockNode(fs::path("/dev/block") / uevent_data.block_device);
+          }
+          WaitForBlockNode(fs::path("/dev/block") / disk);
+          partition->primary_block_device_ = fs::path("/dev/block") / disk;
           partition->alternate_block_device_ = partition->primary_block_device_;
           partition->is_present_ = true;
           LOGINFO("Found a match '%s' '%s'\n", uevent_data.block_device.c_str(), device.c_str());
           partition->FindActualBlockDevice();
           return;
         }
+        // Removing the disk also removes its sub-partitions.
+        if (uevent_data.action == "remove" && uevent_data.type == "partition") return;
         if (uevent_data.action == "remove") {
           partition->is_present_ = false;
           partition->primary_block_device_ = "";
@@ -3126,7 +3166,8 @@ void TWPartitionManager::ReadUevent() const {
     return;
   }
   if (const UeventBlockData uevent_data = GetEventBlockValues(buf, static_cast<int>(len));
-    uevent_data.subsystem == "block" && uevent_data.type == "disk") {
+    uevent_data.subsystem == "block" &&
+    (uevent_data.type == "disk" || uevent_data.type == "partition")) {
     PartitionManager.HandleUevent(uevent_data);
   }
 }
