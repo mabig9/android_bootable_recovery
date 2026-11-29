@@ -278,6 +278,12 @@ static void ListenAndExecuteMinadbdCommands(
 static void CreateMinadbdServiceAndExecuteCommands(
     const std::map<MinadbdCommand, CommandFunction>& command_map,
     bool rescue_mode __unused, std::string install_file __unused) {
+  // TWRP ignores SIGPIPE for its whole life (twrp.cpp main). Restore that state
+  // afterwards instead of SIG_DFL: the "twrp sideload" client loses its adb shell
+  // when USB switches to sideload, and the next print to that closed pipe would
+  // otherwise kill recovery.
+  struct sigaction old_sigpipe {};
+  sigaction(SIGPIPE, nullptr, &old_sigpipe);
   signal(SIGPIPE, SIG_IGN);
 
   android::base::unique_fd recovery_socket;
@@ -332,7 +338,7 @@ static void CreateMinadbdServiceAndExecuteCommands(
     }
   }
 
-  signal(SIGPIPE, SIG_DFL);
+  sigaction(SIGPIPE, &old_sigpipe, nullptr);
 }
 
   int twrp_sideload(const char* install_file, Device::BuiltinAction* reboot_action) {
