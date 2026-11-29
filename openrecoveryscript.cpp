@@ -376,37 +376,25 @@ int OpenRecoveryScript::run_script_file(void) {
 				DataManager::SetValue("tw_action_text2", gui_parse_text("{@sideload}"));
 				install_cmd = -1;
 
-				int wipe_cache = 0;
 				string result;
 
 				gui_msg("start_sideload=Starting ADB sideload feature...");
 
+				// twrp_sideload() already installs the package from the FUSE
+				// mount and tears down minadbd before it returns, the same
+				// as the GUI path in GUIAction::adbsideload(). Installing
+				// FUSE_SIDELOAD_HOST_PATHNAME again here hit the closed mount
+				// and killed recovery, leaving this script file behind.
 				Device::BuiltinAction reboot_action = Device::REBOOT_BOOTLOADER;
 				ret_val = twrp_sideload("/", &reboot_action);
 				if (ret_val != 0) {
 					if (ret_val == -2)
 						gui_err("need_new_adb=You need adb 1.0.32 or newer to sideload to this device.");
 					ret_val = 1; // failure
-				} else if (TWinstall_zip(FUSE_SIDELOAD_HOST_PATHNAME, &wipe_cache) == 0) {
-					if (wipe_cache)
-						PartitionManager.WipeByPath("/cache");
-				} else {
-					ret_val = 1; // failure
 				}
 				PartitionManager.UnlockBlockPartitions();
 				PartitionManager.UpdateSystemDetails();
 				sideload = 1; // Causes device to go to the home screen afterwards
-				pid_t sideload_child_pid = GetMiniAdbdPid();
-				if (sideload_child_pid != 0) {
-					LOGINFO("Signaling child sideload process to exit.\n");
-					struct stat st;
-					// Calling stat() on this magic filename signals the minadbd
-					// subprocess to shut down.
-					stat(FUSE_SIDELOAD_HOST_EXIT_PATHNAME, &st);
-					int status;
-					LOGINFO("Waiting for child sideload process to exit.\n");
-					waitpid(sideload_child_pid, &status, 0);
-				}
 				property_set("ctl.start", "adbd");
 				gui_msg("done=Done.");
 			} else if (strcmp(command, "fixperms") == 0 || strcmp(command, "fixpermissions") == 0 || strcmp(command, "fixcontexts") == 0) {
