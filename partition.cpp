@@ -2687,6 +2687,10 @@ bool TWPartition::FindWildcardBlockDevices(const std::string& device) {
     std::string buffer = std::format("{} {}-{} auto defaults defaults", item, mount_point_,
                                      ++mount_point_index);
     part->ProcessFstabLine(buffer.c_str(), false, nullptr);
+    // Mount the partitions with the options of the entry they were found from (utf8)
+    part->mount_flags_ = mount_flags_;
+    part->mount_options_ = mount_options_;
+    part->fs_flags = fs_flags;
     // Prefer the label, number whatever name is already taken.
     std::string display = GetVolumeLabel(item);
     if (display.empty()) display = storage_name_;
