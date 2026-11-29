@@ -450,7 +450,9 @@ void TWPartition::OverrideBlockDevicesFromFlags(const int fstab_version, bool di
 }
 
 void TWPartition::ApplyBlockDeviceAttributes(std::string_view line) {
-  if (line.starts_with("/devices/")) {
+  // A v2 fstab line starts with the sysfs path. twrp.flags only has the v1 order
+  // (mount point first), so also look at the block device column itself.
+  if (line.starts_with("/devices/") || primary_block_device_.starts_with("/devices/")) {
     sysfs_entry_ = primary_block_device_;
     primary_block_device_ = "";
     is_storage_ = true;
