@@ -51,6 +51,7 @@
 #include <fs_mgr.h>
 #include <fs_mgr_dm_linear.h>
 #include <android-base/properties.h>
+#include <chrono>
 #include <android-base/strings.h>
 #include <android-base/unique_fd.h>
 #include <fstab/fstab.h>
@@ -2620,6 +2621,11 @@ bool TWPartitionManager::DisableMtp() {
   }
 #endif
   android::base::SetProperty("sys.usb.config", "adb");
+  // Let init finish the switch before anyone changes the config again. ADB
+  // sideload sets "none" right after this, and an "adb" action that init
+  // handles late then starts adbd again, which keeps minadbd off the USB.
+  if (!android::base::WaitForProperty("sys.usb.state", "adb", std::chrono::seconds(5)))
+    LOGINFO("USB state did not reach adb after disabling MTP\n");
 #ifdef TW_HAS_MTP
   DataManager::SetValue("tw_mtp_enabled", 0);
   return true;
